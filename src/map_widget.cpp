@@ -4,10 +4,14 @@
 #include <QWheelEvent>
 #include <QMouseEvent>
 #include <cmath>
+#include <algorithm>
 
 MapWidget::MapWidget(QWidget *parent)
     : QWidget(parent)
-    , has_robot_pose_(false)
+    , goal_x_(0.0)
+    , goal_y_(0.0)
+    , has_goal_pose_(false)
+    , click_enabled_(false)
     , scale_(1.0)
     , offset_(0, 0)
     , dragging_(false)
@@ -35,22 +39,84 @@ void MapWidget::updateMap(const nav_msgs::msg::OccupancyGrid::SharedPtr msg)
     map_image_ = convertMapToImage(msg);
     map_pixmap_ = QPixmap::fromImage(map_image_);
     
+    // Auto-fit map to widget when first loaded
+    fitMapToWidget();
+    
     update();
 }
 
-void MapWidget::updateRobotPose(const geometry_msgs::msg::Pose& pose)
+
+
+void MapWidget::setGoalPose(double x, double y)
 {
-    robot_pose_ = pose;
-    has_robot_pose_ = true;
+    goal_x_ = x;
+    goal_y_ = y;
+    has_goal_pose_ = true;
     update();
 }
+
+void MapWidget::clearGoalPose()
+{
+    has_goal_pose_ = false;
+    update();
+}
+
+void MapWidget::setClickEnabled(bool enabled)
+{
+    click_enabled_ = enabled;
+    if (enabled) {
+        setCursor(Qt::CrossCursor);
+    } else {
+        setCursor(Qt::ArrowCursor);
+    }
+}
+
+
+
+void MapWidget::fitMapToWidget()
+{
+    if (map_pixmap_.isNull()) return;
+    
+    // Calculate scale to fit map in widget
+    double widget_width = width();
+    double widget_height = height();
+    
+    if (widget_width <= 0 || widget_height <= 0) return;
+    
+    double scale_x = widget_width / map_pixmap_.width();
+    double scale_y = widget_height / map_pixmap_.height();
+    
+    // Use the smaller scale to ensure map fits completely
+    scale_ = std::min(scale_x, scale_y) * 0.9; // 0.9 to leave some margin
+    
+    // Center the map
+    offset_ = QPointF(0, 0);
+    
+    update();
+}
+
+void MapWidget::resetView()
+{
+    fitMapToWidget();
+}
+
+void MapWidget::calculateOptimalScale()
+{
+    if (map_pixmap_.isNull()) return;
+    
+    // This function can be called to recalculate optimal scale
+    // when widget is resized
+    fitMapToWidget();
+}
+
+
 
 void MapWidget::clearMap()
 {
     map_image_ = QImage();
     map_pixmap_ = QPixmap();
     current_map_.reset();
-    has_robot_pose_ = false;
+    has_goal_pose_ = false;
     update();
 }
 
@@ -100,27 +166,27 @@ void MapWidget::paintEvent(QPaintEvent*)
         // Draw map centered
         painter.drawPixmap(-map_pixmap_.width() / 2, -map_pixmap_.height() / 2, map_pixmap_);
         
-        // Draw robot position if available
-        if (has_robot_pose_) {
-            QPointF robot_pos = mapToWidget(robot_pose_.position.x, robot_pose_.position.y);
+
+        
+        // Draw goal position if available
+        if (has_goal_pose_) {
+            QPointF goal_pos = mapToWidget(goal_x_, goal_y_);
             
-            // Draw robot as a blue circle with direction arrow
-            painter.setPen(QPen(Qt::blue, 3));
-            painter.setBrush(QBrush(Qt::blue, Qt::SolidPattern));
-            painter.drawEllipse(robot_pos, 10, 10);
+            // Draw goal as a red circle with arrow
+            painter.setPen(QPen(Qt::red, 3));
+            painter.setBrush(QBrush(Qt::red, Qt::SolidPattern));
+            painter.drawEllipse(goal_pos, 12, 12);
             
-            // Draw direction arrow
-            // Extract yaw from quaternion
-            double yaw = std::atan2(2.0 * (robot_pose_.orientation.w * robot_pose_.orientation.z + 
-                                          robot_pose_.orientation.x * robot_pose_.orientation.y),
-                                   1.0 - 2.0 * (robot_pose_.orientation.y * robot_pose_.orientation.y + 
-                                               robot_pose_.orientation.z * robot_pose_.orientation.z));
-            
-            double arrow_length = 20;
-            QPointF arrow_end(robot_pos.x() + arrow_length * std::cos(yaw),
-                            robot_pos.y() + arrow_length * std::sin(yaw));
-            painter.setPen(QPen(Qt::yellow, 3));
-            painter.drawLine(robot_pos, arrow_end);
+            // Draw goal flag
+            painter.setPen(QPen(Qt::darkRed, 2));
+            painter.drawLine(goal_pos.x(), goal_pos.y() - 12, goal_pos.x(), goal_pos.y() - 30);
+            painter.setBrush(QBrush(Qt::red, Qt::SolidPattern));
+            QPointF flag_points[] = {
+                QPointF(goal_pos.x(), goal_pos.y() - 30),
+                QPointF(goal_pos.x() + 15, goal_pos.y() - 25),
+                QPointF(goal_pos.x(), goal_pos.y() - 20)
+            };
+            painter.drawPolygon(flag_points, 3);
         }
         
         painter.restore();
@@ -149,12 +215,18 @@ void MapWidget::paintEvent(QPaintEvent*)
     }
     
     // Draw control hints
-    painter.drawText(10, height() - 20, "Mouse: Drag to pan, Scroll to zoom");
+    painter.drawText(10, height() - 20, "Mouse: Drag to pan, Scroll to zoom | Fit: F | Reset: R");
 }
 
 void MapWidget::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
+    
+    // Recalculate scale when widget is resized
+    if (!map_pixmap_.isNull()) {
+        calculateOptimalScale();
+    }
+    
     update();
 }
 
@@ -176,8 +248,15 @@ void MapWidget::wheelEvent(QWheelEvent *event)
 void MapWidget::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::LeftButton) {
-        dragging_ = true;
-        last_mouse_pos_ = event->pos();
+        if (click_enabled_ && current_map_) {
+            // Convert click position to map coordinates
+            QPointF widget_pos = event->pos() - QPointF(width() / 2.0 + offset_.x(), height() / 2.0 + offset_.y());
+            QPointF map_pos = widgetToMap(widget_pos);
+            emit mapClicked(map_pos.x(), map_pos.y());
+        } else {
+            dragging_ = true;
+            last_mouse_pos_ = event->pos();
+        }
     }
 }
 
@@ -200,25 +279,39 @@ void MapWidget::mouseReleaseEvent(QMouseEvent *event)
 
 QPointF MapWidget::mapToWidget(double map_x, double map_y) const
 {
-    // Convert from map coordinates to widget coordinates
-    double pixel_x = (map_x - map_origin_x_) / map_resolution_;
-    double pixel_y = (map_y - map_origin_y_) / map_resolution_;
+    if (!current_map_) {
+        return QPointF(0, 0);
+    }
     
-    // Apply transformations
-    pixel_x = pixel_x * scale_ - map_width_ * scale_ / 2.0;
-    pixel_y = -pixel_y * scale_ + map_height_ * scale_ / 2.0;  // Flip y for Qt coordinate system
+    // Convert from map coordinates (meters) to map pixel coordinates
+    double map_pixel_x = (map_x - map_origin_x_) / map_resolution_;
+    double map_pixel_y = (map_y - map_origin_y_) / map_resolution_;
     
-    return QPointF(pixel_x, pixel_y);
+    // Convert from map pixel coordinates to widget coordinates
+    // Map origin is at bottom-left, Qt origin is at top-left
+    double widget_x = (map_pixel_x - map_width_ / 2.0) * scale_;
+    double widget_y = (map_height_ / 2.0 - map_pixel_y) * scale_;  // Flip Y axis
+    
+    return QPointF(widget_x, widget_y);
 }
 
 QPointF MapWidget::widgetToMap(const QPointF& widget_point) const
 {
-    // Reverse transformation from widget to map coordinates
-    double pixel_x = (widget_point.x() + map_width_ * scale_ / 2.0) / scale_;
-    double pixel_y = -(widget_point.y() - map_height_ * scale_ / 2.0) / scale_;
+    if (!current_map_) {
+        return QPointF(0, 0);
+    }
     
-    double map_x = pixel_x * map_resolution_ + map_origin_x_;
-    double map_y = pixel_y * map_resolution_ + map_origin_y_;
+    // Convert from widget coordinates to map pixel coordinates
+    double map_pixel_x = widget_point.x() / scale_ + map_width_ / 2.0;
+    double map_pixel_y = map_height_ / 2.0 - widget_point.y() / scale_;  // Flip Y axis
+    
+    // Convert from map pixel coordinates to map coordinates (meters)
+    double map_x = map_pixel_x * map_resolution_ + map_origin_x_;
+    double map_y = map_pixel_y * map_resolution_ + map_origin_y_;
     
     return QPointF(map_x, map_y);
 }
+
+
+
+

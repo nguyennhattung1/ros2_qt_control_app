@@ -9,6 +9,10 @@
 #include <QGroupBox>
 #include <QKeyEvent>
 #include <QStyle>
+#include <QRadioButton>
+#include <QButtonGroup>
+#include <QMessageBox>
+#include <QLineEdit>
 
 MainWindow::MainWindow(std::shared_ptr<rclcpp::Node> node, QWidget *parent)
     : QMainWindow(parent)
@@ -22,16 +26,23 @@ MainWindow::MainWindow(std::shared_ptr<rclcpp::Node> node, QWidget *parent)
     , left_pressed_(false)
     , right_pressed_(false)
     , is_controlling_(false)
+    , goal_set_(false)
+    , current_mode_(MANUAL)
+    , navigation_in_progress_(false)
 {
     setupUI();
     connectSignals();
     
     // Setup ROS2 publishers and subscribers
-    cmd_vel_pub_ = ros_node_->create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
+    cmd_vel_pub_ = ros_node_->create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);//10 => queue size
     
     map_sub_ = ros_node_->create_subscription<nav_msgs::msg::OccupancyGrid>(
         "/map", 10,
         std::bind(&MainWindow::mapCallback, this, std::placeholders::_1));
+    
+    // Setup Navigation2 action client
+    navigation_client_ = rclcpp_action::create_client<nav2_msgs::action::NavigateToPose>(
+        ros_node_, "navigate_to_pose");
     
     // Setup timer for ROS2 spinning
     ros_timer_ = new QTimer(this);
@@ -71,9 +82,24 @@ void MainWindow::setupUI()
     QWidget *control_panel = new QWidget(this);
     QVBoxLayout *control_layout = new QVBoxLayout(control_panel);
     
+    // Mode selection group
+    QGroupBox *mode_group = new QGroupBox("Control Mode", this);
+    QHBoxLayout *mode_layout = new QHBoxLayout(mode_group);
+    
+    manual_mode_radio_ = new QRadioButton("Manual Control", this);
+    navigation_mode_radio_ = new QRadioButton("Navigation Mode", this);
+    manual_mode_radio_->setChecked(true); // Default to manual mode
+    
+    mode_group_ = new QButtonGroup(this);
+    mode_group_->addButton(manual_mode_radio_, 0);
+    mode_group_->addButton(navigation_mode_radio_, 1);
+    
+    mode_layout->addWidget(manual_mode_radio_);
+    mode_layout->addWidget(navigation_mode_radio_);
+    
     // Manual control group
-    QGroupBox *manual_group = new QGroupBox("Manual Control", this);
-    QGridLayout *manual_layout = new QGridLayout(manual_group);
+    manual_group_ = new QGroupBox("Manual Control", this);
+    QGridLayout *manual_layout = new QGridLayout(manual_group_);
     
     // Create control buttons with arrow symbols
     forward_btn_ = new QPushButton("↑\nForward (W)", this);
@@ -129,6 +155,32 @@ void MainWindow::setupUI()
     speed_layout->addLayout(linear_speed_layout);
     speed_layout->addLayout(angular_speed_layout);
     
+    // Navigation control group
+    navigation_group_ = new QGroupBox("Navigation Control", this);
+    QVBoxLayout *navigation_layout = new QVBoxLayout(navigation_group_);
+    
+    QLabel *nav_instructions = new QLabel("Click on the map to set a goal pose", this);
+    nav_instructions->setWordWrap(true);
+    navigation_layout->addWidget(nav_instructions);
+    
+    QHBoxLayout *nav_buttons_layout = new QHBoxLayout();
+    set_goal_btn_ = new QPushButton("Set Goal Mode", this);
+    cancel_goal_btn_ = new QPushButton("Cancel Goal", this);
+    
+    set_goal_btn_->setCheckable(true);
+    cancel_goal_btn_->setEnabled(false);
+    
+    nav_buttons_layout->addWidget(set_goal_btn_);
+    nav_buttons_layout->addWidget(cancel_goal_btn_);
+    navigation_layout->addLayout(nav_buttons_layout);
+    
+    goal_status_label_ = new QLabel("No goal set", this);
+    goal_status_label_->setWordWrap(true);
+    navigation_layout->addWidget(goal_status_label_);
+    
+    // Initially hide navigation group
+    navigation_group_->setVisible(false);
+    
     // Status group
     QGroupBox *status_group = new QGroupBox("Status", this);
     QVBoxLayout *status_layout = new QVBoxLayout(status_group);
@@ -140,6 +192,25 @@ void MainWindow::setupUI()
     QLabel *debug_label = new QLabel("Publishing to: /cmd_vel", this);
     status_layout->addWidget(debug_label);
     
+    // Map control group
+    QGroupBox *map_control_group = new QGroupBox("Map Controls", this);
+    QVBoxLayout *map_control_layout = new QVBoxLayout(map_control_group);
+    
+    QHBoxLayout *map_buttons_layout = new QHBoxLayout();
+    fit_map_btn_ = new QPushButton("Fit to Window", this);
+    reset_view_btn_ = new QPushButton("Reset View", this);
+    
+    map_buttons_layout->addWidget(fit_map_btn_);
+    map_buttons_layout->addWidget(reset_view_btn_);
+    map_control_layout->addLayout(map_buttons_layout);
+    
+
+    
+    QLabel *map_hint = new QLabel("Mouse: Drag to pan, Scroll to zoom", this);
+    map_hint->setWordWrap(true);
+    map_hint->setStyleSheet("color: gray; font-size: 10px;");
+    map_control_layout->addWidget(map_hint);
+    
     // Keyboard shortcuts info
     QGroupBox *shortcuts_group = new QGroupBox("Keyboard Shortcuts", this);
     QVBoxLayout *shortcuts_layout = new QVBoxLayout(shortcuts_group);
@@ -148,12 +219,17 @@ void MainWindow::setupUI()
         "S/↓ - Backward\n"
         "A/← - Turn Left\n"
         "D/→ - Turn Right\n"
-        "Space - Stop", this);
+        "Space - Stop\n"
+        "F - Fit Map\n"
+        "R - Reset View", this);
     shortcuts_layout->addWidget(shortcuts_label);
     
     // Add all groups to control panel
-    control_layout->addWidget(manual_group);
+    control_layout->addWidget(mode_group);
+    control_layout->addWidget(manual_group_);
     control_layout->addWidget(speed_group);
+    control_layout->addWidget(navigation_group_);
+    control_layout->addWidget(map_control_group);
     control_layout->addWidget(status_group);
     control_layout->addWidget(shortcuts_group);
     control_layout->addStretch();
@@ -190,6 +266,20 @@ void MainWindow::connectSignals()
     // Speed slider connections
     connect(speed_slider_, &QSlider::valueChanged, this, &MainWindow::onSpeedChanged);
     connect(angular_speed_slider_, &QSlider::valueChanged, this, &MainWindow::onAngularSpeedChanged);
+    
+    // Mode selection connections
+    connect(mode_group_, QOverload<int>::of(&QButtonGroup::idClicked), this, &MainWindow::onModeChanged);
+    
+    // Navigation control connections
+    connect(set_goal_btn_, &QPushButton::clicked, this, &MainWindow::onSetGoalPressed);
+    connect(cancel_goal_btn_, &QPushButton::clicked, this, &MainWindow::onCancelGoalPressed);
+    
+    // Map control connections
+    connect(fit_map_btn_, &QPushButton::clicked, this, &MainWindow::onFitMapPressed);
+    connect(reset_view_btn_, &QPushButton::clicked, this, &MainWindow::onResetViewPressed);
+    
+    // Map click connection
+    connect(map_widget_, &MapWidget::mapClicked, this, &MainWindow::onMapClicked);
 }
 
 void MainWindow::keyPressEvent(QKeyEvent *event)
@@ -215,6 +305,12 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
             break;
         case Qt::Key_Space:
             onStopPressed();
+            break;
+        case Qt::Key_F:
+            onFitMapPressed();
+            break;
+        case Qt::Key_R:
+            onResetViewPressed();
             break;
     }
 }
@@ -364,6 +460,11 @@ void MainWindow::onAngularSpeedChanged(int value)
 
 void MainWindow::publishVelocity()
 {
+    // Only publish velocity commands in manual mode
+    if (current_mode_ != MANUAL) {
+        return;
+    }
+    
     auto msg = geometry_msgs::msg::Twist();
     msg.linear.x = linear_velocity_;
     msg.linear.y = 0.0;
@@ -403,4 +504,187 @@ void MainWindow::mapCallback(const nav_msgs::msg::OccupancyGrid::SharedPtr msg)
 void MainWindow::updateROS()
 {
     rclcpp::spin_some(ros_node_);
+}
+
+
+
+void MainWindow::onFitMapPressed()
+{
+    map_widget_->fitMapToWidget();
+    RCLCPP_INFO(ros_node_->get_logger(), "Map fitted to window");
+}
+
+void MainWindow::onResetViewPressed()
+{
+    map_widget_->resetView();
+    RCLCPP_INFO(ros_node_->get_logger(), "Map view reset");
+}
+
+void MainWindow::onModeChanged()
+{
+    int mode_id = mode_group_->checkedId();
+    current_mode_ = (mode_id == 0) ? MANUAL : NAVIGATION;
+    
+    if (current_mode_ == MANUAL) {
+        // Show manual controls, hide navigation controls
+        manual_group_->setVisible(true);
+        navigation_group_->setVisible(false);
+        map_widget_->setClickEnabled(false);
+        status_label_->setText("Manual mode - Use buttons or keyboard to control");
+        RCLCPP_INFO(ros_node_->get_logger(), "Switched to Manual Control mode");
+    } else {
+        // Show navigation controls, hide manual controls
+        manual_group_->setVisible(false);
+        navigation_group_->setVisible(true);
+        map_widget_->setClickEnabled(false); // Will be enabled when "Set Goal Mode" is pressed
+        status_label_->setText("Navigation mode - Click 'Set Goal Mode' then click on map");
+        RCLCPP_INFO(ros_node_->get_logger(), "Switched to Navigation mode");
+    }
+}
+
+void MainWindow::onSetGoalPressed()
+{
+    if (set_goal_btn_->isChecked()) {
+        // Enable goal setting mode
+        map_widget_->setClickEnabled(true);
+        set_goal_btn_->setText("Click on Map");
+        set_goal_btn_->setStyleSheet("QPushButton { background-color: #44ff44; color: black; font-weight: bold; }");
+        status_label_->setText("Click on the map to set navigation goal");
+        RCLCPP_INFO(ros_node_->get_logger(), "Goal setting mode activated");
+    } else {
+        // Disable goal setting mode
+        map_widget_->setClickEnabled(false);
+        set_goal_btn_->setText("Set Goal Mode");
+        set_goal_btn_->setStyleSheet("");
+        status_label_->setText("Navigation mode - Click 'Set Goal Mode' then click on map");
+        RCLCPP_INFO(ros_node_->get_logger(), "Goal setting mode deactivated");
+    }
+}
+
+void MainWindow::onCancelGoalPressed()
+{
+    if (navigation_in_progress_) {
+        // Cancel current navigation goal
+        navigation_client_->async_cancel_all_goals();
+        navigation_in_progress_ = false;
+        RCLCPP_WARN(ros_node_->get_logger(), "Navigation goal cancelled");
+    }
+    
+    // Clear goal
+    goal_set_ = false;
+    map_widget_->clearGoalPose();
+    cancel_goal_btn_->setEnabled(false);
+    goal_status_label_->setText("No goal set");
+    status_label_->setText("Navigation mode - Click 'Set Goal Mode' then click on map");
+}
+
+void MainWindow::onMapClicked(double x, double y)
+{
+    if (current_mode_ == NAVIGATION && set_goal_btn_->isChecked()) {
+        // Set goal pose
+        current_goal_.header.frame_id = "map";
+        current_goal_.header.stamp = ros_node_->now();
+        current_goal_.pose.position.x = x;
+        current_goal_.pose.position.y = y;
+        current_goal_.pose.position.z = 0.0;
+        current_goal_.pose.orientation.x = 0.0;
+        current_goal_.pose.orientation.y = 0.0;
+        current_goal_.pose.orientation.z = 0.0;
+        current_goal_.pose.orientation.w = 1.0;
+        
+        goal_set_ = true;
+        map_widget_->setGoalPose(x, y);
+        
+        // Update UI
+        set_goal_btn_->setChecked(false);
+        set_goal_btn_->setText("Set Goal Mode");
+        set_goal_btn_->setStyleSheet("");
+        map_widget_->setClickEnabled(false);
+        cancel_goal_btn_->setEnabled(true);
+        
+        goal_status_label_->setText(QString("Goal set at (%1, %2)").arg(x, 0, 'f', 2).arg(y, 0, 'f', 2));
+        status_label_->setText("Navigating to goal...");
+        
+        // Send navigation goal
+        sendNavigationGoal(x, y);
+        
+        RCLCPP_INFO(ros_node_->get_logger(), "Goal set at (%.2f, %.2f)", x, y);
+    }
+}
+
+void MainWindow::sendNavigationGoal(double x, double y)
+{
+    if (!navigation_client_->wait_for_action_server(std::chrono::seconds(5))) {
+        RCLCPP_ERROR(ros_node_->get_logger(), "Navigation action server not available");
+        status_label_->setText("Error: Navigation server not available");
+        return;
+    }
+    
+    auto goal_msg = nav2_msgs::action::NavigateToPose::Goal();
+    goal_msg.pose = current_goal_;
+    
+    auto send_goal_options = rclcpp_action::Client<nav2_msgs::action::NavigateToPose>::SendGoalOptions();
+    
+    send_goal_options.goal_response_callback =
+        [this](const rclcpp_action::ClientGoalHandle<nav2_msgs::action::NavigateToPose>::SharedPtr & goal_handle) {
+            this->goalResponseCallback(goal_handle);
+        };
+    
+    send_goal_options.feedback_callback =
+        std::bind(&MainWindow::feedbackCallback, this, std::placeholders::_1, std::placeholders::_2);
+    
+    send_goal_options.result_callback =
+        std::bind(&MainWindow::resultCallback, this, std::placeholders::_1);
+    
+    navigation_client_->async_send_goal(goal_msg, send_goal_options);
+    navigation_in_progress_ = true;
+    
+    RCLCPP_INFO(ros_node_->get_logger(), "Sending navigation goal to (%.2f, %.2f)", x, y);
+}
+
+void MainWindow::goalResponseCallback(const rclcpp_action::ClientGoalHandle<nav2_msgs::action::NavigateToPose>::SharedPtr & goal_handle)
+{
+    if (!goal_handle) {
+        RCLCPP_ERROR(ros_node_->get_logger(), "Goal was rejected by server");
+        status_label_->setText("Goal rejected by navigation server");
+        navigation_in_progress_ = false;
+    } else {
+        RCLCPP_INFO(ros_node_->get_logger(), "Goal accepted by server, waiting for result");
+        status_label_->setText("Goal accepted, navigating...");
+    }
+}
+
+void MainWindow::feedbackCallback(rclcpp_action::ClientGoalHandle<nav2_msgs::action::NavigateToPose>::SharedPtr,
+                                  const std::shared_ptr<const nav2_msgs::action::NavigateToPose::Feedback> feedback)
+{
+    double distance_remaining = feedback->distance_remaining;
+    goal_status_label_->setText(QString("Distance remaining: %1 m").arg(distance_remaining, 0, 'f', 2));
+}
+
+void MainWindow::resultCallback(const rclcpp_action::ClientGoalHandle<nav2_msgs::action::NavigateToPose>::WrappedResult & result)
+{
+    navigation_in_progress_ = false;
+    
+    switch(result.code) {
+        case rclcpp_action::ResultCode::SUCCEEDED:
+            RCLCPP_INFO(ros_node_->get_logger(), "Navigation goal succeeded!");
+            status_label_->setText("Goal reached successfully!");
+            goal_status_label_->setText("Goal reached");
+            break;
+        case rclcpp_action::ResultCode::ABORTED:
+            RCLCPP_WARN(ros_node_->get_logger(), "Navigation goal was aborted");
+            status_label_->setText("Navigation aborted");
+            goal_status_label_->setText("Goal aborted");
+            break;
+        case rclcpp_action::ResultCode::CANCELED:
+            RCLCPP_WARN(ros_node_->get_logger(), "Navigation goal was canceled");
+            status_label_->setText("Navigation canceled");
+            goal_status_label_->setText("Goal canceled");
+            break;
+        default:
+            RCLCPP_ERROR(ros_node_->get_logger(), "Unknown result code");
+            status_label_->setText("Navigation failed");
+            goal_status_label_->setText("Goal failed");
+            break;
+    }
 }

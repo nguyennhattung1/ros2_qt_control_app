@@ -7,6 +7,7 @@
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <vector>
+#include <deque>
 
 class MapWidget : public QWidget
 {
@@ -16,8 +17,15 @@ public:
     explicit MapWidget(QWidget *parent = nullptr);
     
     void updateMap(const nav_msgs::msg::OccupancyGrid::SharedPtr msg);
-    void updateRobotPose(const geometry_msgs::msg::Pose& pose);
+    void setGoalPose(double x, double y);
+    void clearGoalPose();
     void clearMap();
+    void setClickEnabled(bool enabled);
+    void fitMapToWidget();
+    void resetView();
+
+signals:
+    void mapClicked(double x, double y);
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -31,15 +39,17 @@ private:
     QImage convertMapToImage(const nav_msgs::msg::OccupancyGrid::SharedPtr msg);
     QPointF mapToWidget(double map_x, double map_y) const;
     QPointF widgetToMap(const QPointF& widget_point) const;
+    void calculateOptimalScale();
     
     // Map data
     QImage map_image_;
     QPixmap map_pixmap_;
     nav_msgs::msg::OccupancyGrid::SharedPtr current_map_;
     
-    // Robot pose
-    geometry_msgs::msg::Pose robot_pose_;
-    bool has_robot_pose_;
+    // Goal pose
+    double goal_x_, goal_y_;
+    bool has_goal_pose_;
+    bool click_enabled_;
     
     // Display parameters
     double scale_;
